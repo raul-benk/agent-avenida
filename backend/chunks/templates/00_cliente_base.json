@@ -1,0 +1,15 @@
+{
+  "lead": {
+    "profile": {
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "vehicle_interest": {
+      "category": null,
+      "model": null,
+      "budget": null,
+      "summary": null
+    }
+  }
+}

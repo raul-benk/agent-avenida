@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0.0",
+  "active_chunks": [
+    "00_cliente_base"
+  ],
+  "journey": {
+    "intencao": null,
+    "e_de_joinville": null,
+    "aceita_visita": null
+  },
+  "lead": {
+    "profile": {
+      "name": null,
+      "phone": null,
+      "email": null
+    },
+    "vehicle_interest": {
+      "category": null,
+      "model": null,
+      "budget": null,
+      "summary": null
+    }
+  },
+  "qualification": {
+    "negotiation_method": null,
+    "trade": {
+      "detected": false,
+      "current_vehicle": null,
+      "current_vehicle_model": null,
+      "current_vehicle_year": null,
+      "current_vehicle_km": null,
+      "mechanical_condition": null,
+      "body_condition": null,
+      "documentation_status": null,
+      "missing_fields": [],
+      "trade_in_expected": null,
+      "documentation_ready": null
+    }
+  },
+  "branch_context": {},
+  "scheduling": {
+    "status": "NOT_STARTED",
+    "preferred_store": null,
+    "preferred_slot": null
+  },
+  "metadata": {
+    "last_chunk_added": "00_cliente_base",
+    "updated_at": null
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "scheduling": {
+    "visit_mode": "REMOTE_ONLY",
+    "eligible_to_schedule": false
+  }
+}

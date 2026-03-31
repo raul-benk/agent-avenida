@@ -1,0 +1,9 @@
+{
+  "name": "agent-zoi-workspace",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev:all": "node scripts/dev-all.mjs"
+  }
+}

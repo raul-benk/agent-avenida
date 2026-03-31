@@ -1,0 +1,8 @@
+{
+  "branch_context": {
+    "purchase_flow": {
+      "joinville_eligible": false,
+      "remote_flow": true
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "scheduling": {
+    "visit_mode": "REMOTE_TO_PRESENTIAL",
+    "eligible_to_schedule": true
+  }
+}
