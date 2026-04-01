@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import copy
+import logging
+from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
@@ -45,17 +47,23 @@ from app.repositories.processing_cycle_repository import ProcessingCycleReposito
 from app.services.communicator_service import CommunicatorService
 from app.services.context_update_service import ContextUpdateService
 from app.services.data_collector_service import DataCollectorService
+from app.services.ghl_client import GHLClient, GHLRequestError
 from app.repositories.agent_run_repository import AgentRunRepository
 from app.repositories.maestro_output_repository import MaestroOutputRepository
 from app.services.maestro_service import MaestroService
 from app.services.openai_runner import LLMExecutionError
 from app.services.processing_cycle_service import ProcessingCycleService
+from app.core.config import get_settings
 from app.services.scheduling_service import SchedulingService
+
+
+logger = logging.getLogger(__name__)
 
 
 class ChatService:
     def __init__(self, db: Session) -> None:
         self.db = db
+        self.settings = get_settings()
         self.contacts = ContactRepository(db)
         self.conversations = ConversationRepository(db)
         self.contexts = ConversationContextRepository(db)
@@ -69,6 +77,7 @@ class ChatService:
         self.maestro = MaestroService(maestro_outputs=self.maestro_outputs, agent_runs=self.agent_runs)
         self.communicator = CommunicatorService(agent_runs=self.agent_runs)
         self.scheduling = SchedulingService()
+        self.ghl = GHLClient()
 
     def create_or_resume_session(self, payload: ChatSessionRequest) -> ChatSessionResponse:
         if payload.conversation_id:
@@ -170,6 +179,11 @@ class ChatService:
                 evolution_list=evolution_list,
                 asked_name=communicator_reply.asked_name if communicator_reply is not None else False,
                 offered_visit=communicator_reply.offered_visit if communicator_reply is not None else False,
+                maestro_payload=maestro_decision,
+            )
+            evolution_list = self._run_ghl_command_actions(
+                conversation=conversation,
+                evolution_list=evolution_list,
                 maestro_payload=maestro_decision,
             )
             if ai_messages:
@@ -324,7 +338,7 @@ class ChatService:
                 "content": message.content,
                 "created_at": message.created_at.isoformat(),
             }
-            for message in messages[-13:]
+            for message in messages
         ]
         decision = self.maestro.decide(
             conversation=conversation,
@@ -367,6 +381,253 @@ class ChatService:
         evolution_list.data_json = updated_data
         return self.evolution_lists.save(evolution_list)
 
+    def _run_ghl_command_actions(
+        self,
+        *,
+        conversation: Conversation,
+        evolution_list: EvolutionList,
+        maestro_payload: dict,
+    ) -> EvolutionList:
+        # Deep copy garante que SQLAlchemy detecta a mudança ao reatribuir data_json
+        data = copy.deepcopy(evolution_list.data_json)
+        amc = data.setdefault("amc", {})
+        actions = amc.setdefault("ghl_actions", {})
+        scheduling = data.setdefault("scheduling", {})
+        if not isinstance(scheduling, dict):
+            scheduling = {}
+            data["scheduling"] = scheduling
+        command = str(maestro_payload.get("command") or "")
+        contact_id = str(amc.get("external_contact_id") or "").strip()
+
+        if not contact_id:
+            logger.warning(
+                "GHL actions skipped for conversation %s: external_contact_id not set (command=%s)",
+                conversation.id,
+                command,
+            )
+            return evolution_list
+
+        changed = False
+
+        if command == "CMD_ESCALAR_VENDEDOR":
+            if not actions.get("escalation_note_created"):
+                handoff_reason = str(amc.get("handoff_reason") or "ESCALADO")
+                note_text = self._build_close_summary_note(
+                    conversation=conversation,
+                    evolution_data=data,
+                    reason=handoff_reason,
+                )
+                try:
+                    note_response = self.ghl.create_contact_note(contact_id=contact_id, body=note_text)
+                    actions["escalation_note_created"] = True
+                    actions["escalation_note_id"] = note_response.get("id") or note_response.get("noteId")
+                    changed = True
+                except GHLRequestError:
+                    logger.exception("Failed to create escalation note for contact %s", contact_id)
+
+            changed = self._ensure_workflow_action(
+                actions=actions,
+                flag_key="escalation_workflow_added",
+                contact_id=contact_id,
+                workflow_id=self.settings.ghl_workflow_escalation_id,
+            ) or changed
+
+        if command == "CMD_ENCERRAR_CONVERSA":
+            if not actions.get("close_note_created"):
+                note_text = self._build_close_summary_note(
+                    conversation=conversation,
+                    evolution_data=data,
+                    reason="ENCERRAMENTO_SOLICITADO_CLIENTE",
+                )
+                try:
+                    note_response = self.ghl.create_contact_note(contact_id=contact_id, body=note_text)
+                    actions["close_note_created"] = True
+                    actions["close_note_id"] = note_response.get("id") or note_response.get("noteId")
+                    changed = True
+                except GHLRequestError:
+                    logger.exception("Failed to create close note for contact %s", contact_id)
+
+            changed = self._ensure_workflow_action(
+                actions=actions,
+                flag_key="close_workflow_added",
+                contact_id=contact_id,
+                workflow_id=self.settings.ghl_workflow_close_id,
+            ) or changed
+
+        visit_interest = str(amc.get("visit_interest") or "")
+        visit_mode = str(amc.get("visit_mode") or "")
+        slot = scheduling.get("preferred_slot")
+
+        print(
+            f"[GHL_ACTIONS] conversation={conversation.id} command={command} "
+            f"contact_id={contact_id!r} visit_interest={visit_interest!r} "
+            f"visit_mode={visit_mode!r} slot={slot!r} "
+            f"appointment_created={actions.get('appointment_created')} "
+            f"scheduling_status={scheduling.get('status')}",
+            flush=True,
+        )
+
+        # Quando Maestro decide CMD_INICIAR_AGENDAMENTO, o lead claramente quer agendar.
+        # Se visit_interest não foi capturado pelo DataCollector (tokens não cobriram a expressão),
+        # inferimos ACCEPTED a partir do comando e persistimos para que o appointment seja criado.
+        if command == "CMD_INICIAR_AGENDAMENTO" and not visit_interest:
+            visit_interest = "ACCEPTED"
+            amc["visit_interest"] = "ACCEPTED"
+            changed = True
+            print(f"[GHL_ACTIONS] visit_interest inferred from CMD_INICIAR_AGENDAMENTO → ACCEPTED", flush=True)
+
+        # Se visit_interest está ACCEPTED mas visit_mode não foi capturado (ex: "ir até aí" que
+        # ativa visit_interest mas não visit_mode), default para VISIT para que o calendar_id seja resolvido.
+        if visit_interest == "ACCEPTED" and not visit_mode:
+            visit_mode = "VISIT"
+            amc["visit_mode"] = "VISIT"
+            changed = True
+            print(f"[GHL_ACTIONS] visit_mode defaulted to VISIT (was empty)", flush=True)
+
+        if command == "CMD_INICIAR_AGENDAMENTO" and visit_interest == "ACCEPTED" and not slot:
+            calendar_id = self._resolve_calendar_id(visit_mode)
+            slots_flag = f"slots_loaded_{visit_mode.lower() or 'unknown'}"
+            print(
+                f"[GHL_ACTIONS] loading slots calendar_id={calendar_id} flag={slots_flag} already_set={actions.get(slots_flag)}",
+                flush=True,
+            )
+            if calendar_id and not actions.get(slots_flag):
+                now = datetime.now()
+                start_date = now.date().isoformat()
+                end_date = (now + timedelta(days=14)).date().isoformat()
+                free_slots = self.ghl.get_calendar_free_slots(
+                    calendar_id=calendar_id,
+                    start_date=start_date,
+                    end_date=end_date,
+                    timezone=self.settings.ghl_timezone,
+                )
+                print(f"[GHL_ACTIONS] free_slots returned {len(free_slots)} slots", flush=True)
+                scheduling["available_slots"] = free_slots[:8]
+                if free_slots and scheduling.get("status") in {"NOT_STARTED", "VISIT_ACCEPTED_PENDING_SELLER"}:
+                    scheduling["status"] = "SLOTS_AVAILABLE"
+                actions[slots_flag] = True
+                changed = True
+
+        if slot and visit_interest == "ACCEPTED" and not actions.get("appointment_created"):
+            calendar_id = self._resolve_calendar_id(visit_mode)
+            start_time_iso = self.ghl.parse_slot_to_iso(str(slot), timezone_name=self.settings.ghl_timezone)
+            print(
+                f"[GHL_ACTIONS] create_appointment slot={slot!r} iso={start_time_iso!r} "
+                f"calendar_id={calendar_id!r} contact_id={contact_id!r}",
+                flush=True,
+            )
+            if not calendar_id:
+                print(f"[GHL_ACTIONS] SKIP appointment: calendar_id is empty (visit_mode={visit_mode!r})", flush=True)
+            elif not start_time_iso:
+                print(f"[GHL_ACTIONS] SKIP appointment: parse_slot_to_iso returned None for slot={slot!r}", flush=True)
+            else:
+                try:
+                    response = self.ghl.create_appointment(
+                        location_id=self.settings.ghl_location_id,
+                        calendar_id=calendar_id,
+                        contact_id=contact_id,
+                        start_time_iso=start_time_iso,
+                        timezone=self.settings.ghl_timezone,
+                        title=f"Atendimento Avenida - {visit_mode or 'VISIT'}",
+                    )
+                    actions["appointment_created"] = True
+                    actions["appointment_id"] = response.get("id") or response.get("appointmentId")
+                    actions["appointment_start"] = start_time_iso
+                    actions["appointment_calendar_id"] = calendar_id
+                    scheduling["status"] = "CONFIRMED_API"
+                    changed = True
+                    print(f"[GHL_ACTIONS] appointment created id={actions['appointment_id']}", flush=True)
+                except GHLRequestError as exc:
+                    print(f"[GHL_ACTIONS] appointment FAILED status={exc.status_code} body={exc.body}", flush=True)
+                    logger.exception("Failed to create appointment for contact %s", contact_id)
+        elif slot and visit_interest == "ACCEPTED" and actions.get("appointment_created"):
+            print(f"[GHL_ACTIONS] appointment already created, skipping", flush=True)
+        elif slot and visit_interest != "ACCEPTED":
+            print(f"[GHL_ACTIONS] SKIP appointment: visit_interest={visit_interest!r} is not ACCEPTED", flush=True)
+        elif not slot:
+            print(f"[GHL_ACTIONS] SKIP appointment: slot is empty", flush=True)
+
+        if not changed:
+            return evolution_list
+        evolution_list.version += 1
+        evolution_list.data_json = data
+        return self.evolution_lists.save(evolution_list)
+
+    def _resolve_calendar_id(self, visit_mode: str) -> str:
+        if visit_mode == "VIDEO_CALL":
+            return self.settings.ghl_calendar_video_id
+        if visit_mode == "VISIT":
+            return self.settings.ghl_calendar_visit_id
+        return ""
+
+    def _ensure_workflow_action(
+        self,
+        *,
+        actions: dict,
+        flag_key: str,
+        contact_id: str,
+        workflow_id: str,
+    ) -> bool:
+        if actions.get(flag_key):
+            return False
+        if not workflow_id:
+            return False
+        try:
+            result = self.ghl.add_contact_to_workflow(contact_id=contact_id, workflow_id=workflow_id)
+            if result.get("ok"):
+                actions[flag_key] = True
+                return True
+        except GHLRequestError:
+            logger.exception("Failed to add contact %s to workflow %s", contact_id, workflow_id)
+        return False
+
+    def _build_close_summary_note(
+        self,
+        *,
+        conversation: Conversation,
+        evolution_data: dict,
+        reason: str,
+    ) -> str:
+        amc = evolution_data.get("amc", {}) if isinstance(evolution_data, dict) else {}
+        scheduling = evolution_data.get("scheduling", {}) if isinstance(evolution_data, dict) else {}
+        qualification = evolution_data.get("qualification", {}) if isinstance(evolution_data, dict) else {}
+        lead = evolution_data.get("lead", {}) if isinstance(evolution_data, dict) else {}
+        interest = lead.get("vehicle_interest", {}) if isinstance(lead, dict) else {}
+        vehicle_query = amc.get("vehicle_query", {}) if isinstance(amc, dict) else {}
+
+        # Prioridade: raw_query (texto original do lead) → summary → model → "nao informado"
+        vehicle_str = (
+            vehicle_query.get("raw_query")
+            or interest.get("summary")
+            or interest.get("model")
+            or "nao informado"
+        )
+
+        trade = qualification.get("trade", {}) if isinstance(qualification, dict) else {}
+        trade_str = "nao"
+        if trade.get("detected"):
+            trade_model = trade.get("current_vehicle_model") or ""
+            trade_year = trade.get("current_vehicle_year") or ""
+            trade_km = trade.get("current_vehicle_km") or ""
+            parts = [p for p in [str(trade_model), str(trade_year) if trade_year else "", str(trade_km) if trade_km else ""] if p]
+            trade_str = " / ".join(parts) if parts else "sim (dados incompletos)"
+
+        negotiation = qualification.get("negotiation_method") or amc.get("negotiation_method") or "nao informado"
+
+        scheduling_status = scheduling.get("status", "NOT_STARTED")
+        preferred_slot = scheduling.get("preferred_slot") or ""
+        scheduling_str = f"{scheduling_status} {preferred_slot}".strip()
+
+        summary_lines = [
+            "[Resumo de Atendimento IA - Avenida Veículos]",
+            f"- Veiculo de interesse: {vehicle_str}",
+            f"- Troca: {trade_str}",
+            f"- Negociacao: {negotiation}",
+            f"- Agendamento: {scheduling_str}",
+            f"- Motivo encerramento: {reason}",
+        ]
+        return "\n".join(summary_lines)
+
     def _apply_scheduling_post_maestro(
         self,
         *,
@@ -396,7 +657,7 @@ class ChatService:
                 "content": message.content,
                 "created_at": message.created_at.isoformat(),
             }
-            for message in messages[-13:]
+            for message in messages
         ]
         reply = self.communicator.compose_reply(
             conversation=conversation,
@@ -412,8 +673,15 @@ class ChatService:
                 for message in messages
             ],
         )
-        raw_parts = [part.strip() for part in reply.message_parts if isinstance(part, str) and part.strip()]
-        if not raw_parts and reply.content.strip():
+        _COMMAND_PREFIXES = ("CMD_", "cmd_")
+        raw_parts = [
+            part.strip()
+            for part in reply.message_parts
+            if isinstance(part, str)
+            and part.strip()
+            and not any(part.strip().startswith(p) for p in _COMMAND_PREFIXES)
+        ]
+        if not raw_parts and reply.content.strip() and not any(reply.content.strip().startswith(p) for p in _COMMAND_PREFIXES):
             raw_parts = [reply.content.strip()]
         if not raw_parts:
             return [], reply
@@ -450,16 +718,6 @@ class ChatService:
             amc_data["visit_offer_made"] = True
             changed = True
 
-        command = str(maestro_payload.get("command") or "")
-        if command in {"CMD_CONSULTAR_ESTOQUE", "CMD_SUGERIR_ALTERNATIVAS"}:
-            query_raw = (
-                evolution_list.data_json.get("amc", {})
-                .get("vehicle_query", {})
-                .get("raw_query")
-            )
-            if query_raw and amc_data.get("inventory_query_handled") != query_raw:
-                amc_data["inventory_query_handled"] = query_raw
-                changed = True
         if not changed:
             return evolution_list
         evolution_list.version += 1

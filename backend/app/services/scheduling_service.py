@@ -20,15 +20,24 @@ class SchedulingService:
         scheduling = updated_data.setdefault("scheduling", self._default_scheduling())
         changed = False
 
-        if conversation_state != ConversationState.AGENDAMENTO:
+        scheduling_status = scheduling.get("status", "NOT_STARTED")
+
+        # Extrai slot tanto no estado AGENDAMENTO quanto quando slots já foram oferecidos
+        # (SLOTS_AVAILABLE / VISIT_ACCEPTED_PENDING_SELLER), para não depender de transição de estado prévia.
+        slot_capture_active = (
+            conversation_state == ConversationState.AGENDAMENTO
+            or scheduling_status in {"SLOTS_AVAILABLE", "VISIT_ACCEPTED_PENDING_SELLER", "PENDING_SLOT"}
+        )
+
+        if not slot_capture_active:
             return updated_data, False
 
-        if scheduling.get("status") == "NOT_STARTED":
+        if scheduling_status == "NOT_STARTED":
             scheduling["status"] = "PENDING_SLOT"
             changed = True
 
         if self._looks_like_cancellation(latest_client_message):
-            if scheduling.get("status") != "CANCELLED":
+            if scheduling_status != "CANCELLED":
                 scheduling["status"] = "CANCELLED"
                 scheduling["preferred_slot"] = None
                 changed = True
@@ -74,6 +83,7 @@ class SchedulingService:
             "status": "NOT_STARTED",
             "preferred_store": None,
             "preferred_slot": None,
+            "available_slots": [],
         }
 
     def _looks_like_cancellation(self, text: str) -> bool:
@@ -100,7 +110,11 @@ class SchedulingService:
         period_tokens = ["manha", "tarde", "noite"]
         has_day = any(token in normalized for token in day_tokens)
         has_period = any(token in normalized for token in period_tokens)
-        has_hour = re.search(r"\b\d{1,2}h(?:\d{2})?\b", normalized) is not None
+        has_hour = (
+            re.search(r"\b\d{1,2}h(?:\d{2})?\b", normalized) is not None
+            or re.search(r"\b(?:as|às)\s+\d{1,2}(?::\d{2})?\b", normalized) is not None
+            or re.search(r"\b\d{1,2}:\d{2}\b", normalized) is not None
+        )
 
         if has_day or has_period or has_hour:
             return raw

@@ -81,6 +81,7 @@ class DataCollectorService:
             qualification["negotiation_method"] = negotiation_method
 
         visit_interest = self.amc.infer_visit_interest(client_text) or amc_state.get("visit_interest")
+        visit_mode = self.amc.infer_visit_mode(client_text) or amc_state.get("visit_mode")
         if visit_interest:
             amc_state["visit_interest"] = visit_interest
             journey["aceita_visita"] = visit_interest == "ACCEPTED"
@@ -88,6 +89,8 @@ class DataCollectorService:
                 scheduling["status"] = "VISIT_ACCEPTED_PENDING_SELLER"
             elif scheduling.get("status") in {None, "NOT_STARTED"}:
                 scheduling["status"] = "VISIT_DECLINED"
+        if visit_mode:
+            amc_state["visit_mode"] = visit_mode
 
         previous_query_raw = query_state.get("raw_query")
         query_data = self.amc.infer_vehicle_query(client_text, previous_query=query_state)
@@ -133,13 +136,20 @@ class DataCollectorService:
 
         essential_collected = bool(query_data.get("raw_query")) and bool(negotiation_method)
         visit_interest_value = amc_state.get("visit_interest")
-        if (
+        trade_fully_qualified = (
             negotiation_method == "Troca"
             and trade.get("detected")
             and not trade.get("missing_fields")
-        ):
+        )
+
+        # Handoff só acontece APÓS o lead responder ao CTA triplo (visit_interest preenchido)
+        # ou por insistência fora do escopo. Trade qualificado sem CTA ainda precisa do CTA triplo.
+        if trade_fully_qualified and visit_interest_value == "DECLINED":
             amc_state["ready_for_handoff"] = True
             amc_state["handoff_reason"] = "TRADE_QUALIFIED"
+        elif trade_fully_qualified and visit_interest_value == "ACCEPTED":
+            amc_state["ready_for_handoff"] = True
+            amc_state["handoff_reason"] = "VISIT_ACCEPTED"
         elif essential_collected and visit_interest_value == "ACCEPTED":
             amc_state["ready_for_handoff"] = True
             amc_state["handoff_reason"] = "VISIT_ACCEPTED"
@@ -166,7 +176,10 @@ class DataCollectorService:
         vehicle_interest = lead.setdefault("vehicle_interest", {})
         qualification = updated_data.setdefault("qualification", {})
         updated_data.setdefault("journey", {})
-        updated_data.setdefault("scheduling", {"status": "NOT_STARTED", "preferred_store": None, "preferred_slot": None})
+        updated_data.setdefault(
+            "scheduling",
+            {"status": "NOT_STARTED", "preferred_store": None, "preferred_slot": None, "available_slots": []},
+        )
 
         profile.setdefault("name", None)
         profile.setdefault("phone", None)

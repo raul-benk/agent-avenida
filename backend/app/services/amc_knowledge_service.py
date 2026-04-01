@@ -152,7 +152,7 @@ class AMCKnowledgeService:
         "voces",
         "vocês",
         "loja",
-        "amc",
+        "avenida",
         "veiculos",
         "veículos",
     }
@@ -160,15 +160,15 @@ class AMCKnowledgeService:
     def __init__(self) -> None:
         backend_root = Path(__file__).resolve().parents[2]
         repo_root = backend_root.parent
-        self.runtime_path = backend_root / "chunks" / "amc"
-        self.context_path = repo_root / "context" / "amc"
+        self.runtime_path = backend_root / "chunks" / "avenida"
+        self.context_path = repo_root / "context" / "avenida"
         self.faq_path = self._resolve_source_path(
-            runtime_relative="faq/faq-amc-veiculos.txt",
-            context_relative="faq/faq-amc-veiculos.txt",
+            runtime_relative="faq/faq-avenida-veiculos.txt",
+            context_relative="faq/faq-avenida-veiculos.txt",
         )
         self.inventory_path = self._resolve_source_path(
-            runtime_relative="stock/base-veiculos-amc.json",
-            context_relative="estoque/base-veiculos-amc.json",
+            runtime_relative="stock/base-veiculos-avenida.json",
+            context_relative="estoque/base-veiculos-avenida.json",
         )
 
     def _resolve_source_path(self, *, runtime_relative: str, context_relative: str) -> Path:
@@ -182,6 +182,7 @@ class AMCKnowledgeService:
             "name_request_attempted": False,
             "negotiation_method": None,
             "visit_interest": None,
+            "visit_mode": None,
             "visit_offer_made": False,
             "ready_for_handoff": False,
             "handoff_reason": None,
@@ -293,21 +294,83 @@ class AMCKnowledgeService:
             "aceito visitar",
             "quero fazer uma visita",
             "test drive",
+            "agendar visita",
+            "agendar uma visita",
+            "video chamada",
+            "videochamada",
+            "chamada de video",
+            "agendar video",
+            "marcar video",
+            "dar uma passada",
+            "posso dar",
+            "passada ai",
+            "passada la",
+            "passar ai",
+            "passar la",
+            "ir ate ai",
+            "ir ate la",
+            "ir la",
+            "ir ai",
+            "quero ir",
+            "vou ate",
+            "vou la",
+            "vou ai",
         )
+        # "continuar pelo whatsapp" / "por aqui mesmo" = sem agendamento, escalona para vendedor
         declined_tokens = (
             "nao quero visitar",
-            "não quero visitar",
             "nao consigo ir",
-            "não consigo ir",
             "prefiro online",
             "sem visita",
             "nao quero ir",
-            "não quero ir",
+            "continuar pelo whatsapp",
+            "continuar aqui",
+            "por aqui mesmo",
+            "pelo whatsapp mesmo",
+            "aqui mesmo",
+            "negociacao por aqui",
+            "continuar a negociacao aqui",
+            "continuar no whatsapp",
         )
         if any(token in normalized for token in declined_tokens):
             return "DECLINED"
         if any(token in normalized for token in accepted_tokens):
             return "ACCEPTED"
+        return None
+
+    def infer_visit_mode(self, text: str) -> str | None:
+        normalized = self._normalize(text)
+        # Tokens específicos para chamada de vídeo — não usar "video" isolado pois
+        # aparece em outros contextos ("posso ver um vídeo do carro?")
+        video_tokens = (
+            "video chamada",
+            "videochamada",
+            "chamada de video",
+            "agendar video",
+            "marcar video",
+            "google meet",
+            "meet",
+        )
+        visit_tokens = (
+            "visita",
+            "showroom",
+            "presencial",
+            "ir na loja",
+            "passar na loja",
+            "na loja",
+            "passada",
+            "passar ai",
+            "passar la",
+            "dar uma passada",
+            "ir la",
+            "ir ai",
+            "ir ate ai",
+            "ir ate la",
+        )
+        if any(token in normalized for token in video_tokens):
+            return "VIDEO_CALL"
+        if any(token in normalized for token in visit_tokens):
+            return "VISIT"
         return None
 
     def infer_vehicle_query(

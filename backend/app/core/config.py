@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     langfuse_public_key: str | None = None
     langfuse_secret_key: str | None = None
     langfuse_host: str = "https://cloud.langfuse.com"
+    ghl_pit_token: str = ""
+    ghl_location_id: str = ""
+    ghl_timezone: str = "America/Sao_Paulo"
+    ghl_calendar_video_id: str = "xGS10kYiecPS0nOqoTvR"
+    ghl_calendar_visit_id: str = "1o6YCIVY1SopSv4oOK8K"
+    ghl_workflow_escalation_id: str = "5cb2749c-cfcc-4ef0-88d6-c39db34bfd51"
+    ghl_workflow_close_id: str = "aa3fb8d4-f8d4-4340-9279-a4782b820ae4"
 
     model_config = SettingsConfigDict(
         env_file=".env",

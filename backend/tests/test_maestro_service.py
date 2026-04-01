@@ -60,11 +60,11 @@ class InMemoryAgentRunRepository:
 
 def test_maestro_persists_llm_decision_and_updates_state() -> None:
     decision = MaestroDecision(
-        command="CMD_CONSULTAR_ESTOQUE",
-        reason="Há opções de estoque aderentes ao que o lead procura.",
+        command="CMD_CONTINUAR_CONVERSA",
+        reason="Ainda faltam dados para avançar o funil.",
         next_state="ATENDIMENTO",
         missing_fields=["amc.negotiation_method"],
-        response_brief="Apresentar opções e pedir o método de negociação.",
+        response_brief="Perguntar de forma leve o metodo de negociacao.",
         confidence=0.93,
     )
     agent_runs = InMemoryAgentRunRepository()
@@ -80,16 +80,13 @@ def test_maestro_persists_llm_decision_and_updates_state() -> None:
         conversation=conversation,
         evolution_data={
             "qualification": {"negotiation_method": None},
-            "amc": {
-                "vehicle_query": {"raw_query": "Ford Ka", "model_query": "Ford Ka"},
-                "inventory": {"matched_count": 2},
-            },
+            "amc": {"vehicle_query": {"raw_query": "Ford Ka", "model_query": "Ford Ka"}},
         },
         recent_messages=[{"author": "CLIENT", "content": "Quero um Ford Ka."}],
         cycle_id="cycle-1",
     )
 
-    assert result.command == "CMD_CONSULTAR_ESTOQUE"
+    assert result.command == "CMD_CONTINUAR_CONVERSA"
     assert conversation.state == ConversationState.ATENDIMENTO
     assert maestro_outputs.items[-1]["cycle_id"] == "cycle-1"
     assert agent_runs.items[-1]["output_snapshot"]["llm"]["model"] == "gpt-5-mini"
@@ -122,7 +119,7 @@ def test_maestro_exposes_latest_payload() -> None:
     assert latest_payload["missing_fields"] == ["amc.negotiation_method"]
 
 
-def test_maestro_uses_13_recent_messages_in_snapshot() -> None:
+def test_maestro_passes_all_recent_messages_without_limit() -> None:
     decision = MaestroDecision(
         command="CMD_CONTINUAR_CONVERSA",
         reason="Continuar coleta.",
@@ -137,7 +134,7 @@ def test_maestro_uses_13_recent_messages_in_snapshot() -> None:
         agent_runs=InMemoryAgentRunRepository(),
         llm_runner=runner,
     )
-    conversation = FakeConversation("conv-13", ConversationState.ATENDIMENTO)
+    conversation = FakeConversation("conv-all", ConversationState.ATENDIMENTO)
 
     maestro.decide(
         conversation=conversation,
@@ -149,9 +146,9 @@ def test_maestro_uses_13_recent_messages_in_snapshot() -> None:
     )
 
     payload = runner.last_kwargs["user_payload"]
-    assert len(payload["recent_messages"]) == 13
+    assert len(payload["recent_messages"]) == 20
     assert payload["recent_messages"][0]["content"] == "msg 0"
-    assert payload["recent_messages"][-1]["content"] == "msg 12"
+    assert payload["recent_messages"][-1]["content"] == "msg 19"
 
 
 def test_maestro_includes_full_history_in_snapshot() -> None:
@@ -219,72 +216,6 @@ def test_maestro_full_history_keeps_complete_message_content() -> None:
 
     payload = runner.last_kwargs["user_payload"]
     assert payload["full_messages"][0]["content"] == long_message
-
-
-def test_maestro_forces_inventory_consult_before_negotiation_when_exact_match_exists() -> None:
-    decision = MaestroDecision(
-        command="CMD_CONTINUAR_CONVERSA",
-        reason="Perguntar negociação.",
-        next_state="ATENDIMENTO",
-        missing_fields=["qualification.negotiation_method"],
-        response_brief="Pergunte negociação.",
-        confidence=0.95,
-    )
-    runner = FakeOpenAIRunner(parsed=decision)
-    maestro = MaestroService(
-        maestro_outputs=InMemoryMaestroOutputRepository(),
-        agent_runs=InMemoryAgentRunRepository(),
-        llm_runner=runner,
-    )
-    conversation = FakeConversation("conv-guard-1", ConversationState.ATENDIMENTO)
-
-    result = maestro.decide(
-        conversation=conversation,
-        evolution_data={
-            "amc": {
-                "vehicle_query": {"raw_query": "Gol"},
-                "inventory_query_handled": None,
-                "inventory": {"exact_match_found": True, "matched_count": 1, "matched_vehicles": [{"id": "1"}]},
-            }
-        },
-        recent_messages=[],
-    )
-
-    assert result.command == "CMD_CONSULTAR_ESTOQUE"
-    assert "inventory-first" in result.reason.lower()
-
-
-def test_maestro_forces_alternatives_when_exact_match_not_found_but_similar_exists() -> None:
-    decision = MaestroDecision(
-        command="CMD_CONTINUAR_CONVERSA",
-        reason="Perguntar negociação.",
-        next_state="ATENDIMENTO",
-        missing_fields=["qualification.negotiation_method"],
-        response_brief="Pergunte negociação.",
-        confidence=0.95,
-    )
-    runner = FakeOpenAIRunner(parsed=decision)
-    maestro = MaestroService(
-        maestro_outputs=InMemoryMaestroOutputRepository(),
-        agent_runs=InMemoryAgentRunRepository(),
-        llm_runner=runner,
-    )
-    conversation = FakeConversation("conv-guard-2", ConversationState.ATENDIMENTO)
-
-    result = maestro.decide(
-        conversation=conversation,
-        evolution_data={
-            "amc": {
-                "vehicle_query": {"raw_query": "Gol"},
-                "inventory_query_handled": None,
-                "inventory": {"exact_match_found": False, "matched_count": 2, "matched_vehicles": [{"id": "1"}, {"id": "2"}]},
-            }
-        },
-        recent_messages=[],
-    )
-
-    assert result.command == "CMD_SUGERIR_ALTERNATIVAS"
-    assert "inventory-first" in result.reason.lower()
 
 
 def test_maestro_forces_seller_handoff_when_trade_is_fully_qualified() -> None:

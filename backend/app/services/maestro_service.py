@@ -19,8 +19,6 @@ class MaestroDecision(BaseModel):
     command: Literal[
         "CMD_CONTINUAR_CONVERSA",
         "CMD_RESPONDER_FAQ",
-        "CMD_CONSULTAR_ESTOQUE",
-        "CMD_SUGERIR_ALTERNATIVAS",
         "CMD_INICIAR_AGENDAMENTO",
         "CMD_ESCALAR_VENDEDOR",
         "CMD_ENCERRAR_CONVERSA",
@@ -34,12 +32,9 @@ class MaestroDecision(BaseModel):
 
 class MaestroService:
     PROMPT_VERSION = "maestro.v1"
-    RECENT_WINDOW_SIZE = 13
     ALLOWED_COMMANDS = [
         "CMD_CONTINUAR_CONVERSA",
         "CMD_RESPONDER_FAQ",
-        "CMD_CONSULTAR_ESTOQUE",
-        "CMD_SUGERIR_ALTERNATIVAS",
         "CMD_INICIAR_AGENDAMENTO",
         "CMD_ESCALAR_VENDEDOR",
         "CMD_ENCERRAR_CONVERSA",
@@ -83,8 +78,7 @@ class MaestroService:
                 response_model=MaestroDecision,
             )
             latency_ms = int((perf_counter() - started_at) * 1000)
-            decision = self._enforce_inventory_first_rule(result.parsed, evolution_data=evolution_data)
-            decision = self._enforce_trade_handoff_rule(decision, evolution_data=evolution_data)
+            decision = result.parsed
             payload = decision.model_dump()
             self.maestro_outputs.create(
                 conversation_id=conversation.id,
@@ -136,56 +130,6 @@ class MaestroService:
 
         return decision
 
-    def _enforce_inventory_first_rule(
-        self,
-        decision: MaestroDecision,
-        *,
-        evolution_data: dict[str, Any],
-    ) -> MaestroDecision:
-        amc = evolution_data.get("amc", {}) if isinstance(evolution_data, dict) else {}
-        if not isinstance(amc, dict):
-            return decision
-
-        query_raw = str(amc.get("vehicle_query", {}).get("raw_query") or "").strip()
-        if not query_raw:
-            return decision
-
-        query_handled = str(amc.get("inventory_query_handled") or "").strip()
-        if query_handled == query_raw:
-            return decision
-
-        if decision.command in {"CMD_CONSULTAR_ESTOQUE", "CMD_SUGERIR_ALTERNATIVAS", "CMD_ENCERRAR_CONVERSA"}:
-            return decision
-
-        inventory = amc.get("inventory", {})
-        if not isinstance(inventory, dict):
-            return decision
-
-        matched_count = int(inventory.get("matched_count", 0) or 0)
-        has_exact = bool(inventory.get("exact_match_found"))
-        has_suggestions = bool(inventory.get("matched_vehicles")) or matched_count > 0
-
-        if not has_exact and not has_suggestions:
-            return decision
-
-        forced_command = "CMD_CONSULTAR_ESTOQUE" if has_exact else "CMD_SUGERIR_ALTERNATIVAS"
-        forced_brief = (
-            "Apresente as opcoes encontradas e confirme qual modelo o lead quer seguir antes de perguntar negociacao."
-        )
-        if forced_command == "CMD_SUGERIR_ALTERNATIVAS":
-            forced_brief = (
-                "Explique que o modelo exato nao apareceu e apresente alternativas aderentes, confirmando qual opcao o lead prefere."
-            )
-
-        return MaestroDecision(
-            command=forced_command,
-            reason=f"Regra inventory-first: consulta para '{query_raw}' ainda nao foi apresentada ao lead.",
-            next_state=decision.next_state,
-            missing_fields=decision.missing_fields,
-            response_brief=forced_brief,
-            confidence=min(decision.confidence, 0.88),
-        )
-
     def _enforce_trade_handoff_rule(
         self,
         decision: MaestroDecision,
@@ -204,12 +148,12 @@ class MaestroService:
         if not isinstance(trade, dict):
             return decision
 
-        trade_detected = bool(trade.get("detected"))
-        trade_missing_fields = trade.get("missing_fields", [])
-        trade_fully_qualified = trade_detected and not trade_missing_fields
+        # Só escala automaticamente quando o DataCollector confirmou handoff por troca completa
+        # (exige negotiation_method == "Troca" + modelo/ano/km coletados).
+        # Não usamos trade_fully_qualified isolado pois ele dispararia antes da negociação ser coletada.
         handoff_ready = bool(amc.get("ready_for_handoff")) and str(amc.get("handoff_reason") or "") == "TRADE_QUALIFIED"
 
-        if not trade_fully_qualified and not handoff_ready:
+        if not handoff_ready:
             return decision
 
         return MaestroDecision(
@@ -256,7 +200,7 @@ class MaestroService:
                     "content": str(message.get("content", ""))[:240],
                     "created_at": message.get("created_at"),
                 }
-                for message in recent_messages[: self.RECENT_WINDOW_SIZE]
+                for message in recent_messages
             ],
             "full_messages": [
                 {
